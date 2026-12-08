@@ -1,90 +1,97 @@
-import { request } from '@/utils/request'
+import { getHttpStatus, request } from '@/utils/request'
 import { commonStore } from '@/store/commonStore'
-import { homeStore } from '@/store/homeStore'
-import { useState, useEffect, useRef } from 'react'
+import { useIsFocused } from '@react-navigation/native'
+import { useCallback, useEffect, useReducer, useState, useSyncExternalStore } from 'react'
+import { AppState } from 'react-native'
+
+type Torrent = {
+  name: string
+  state: string
+  added_on: number
+  num_seeds: number
+  dlspeed: number
+  upspeed: number
+  eta: number
+  time_active: number
+  size: number
+  progress: number
+}
+
+type ServerState = {
+  connection_status?: string
+  dl_info_speed?: number
+  up_info_speed?: number
+}
+
+type MainData = {
+  rid: number
+  full_update: boolean
+  torrents?: Record<string, Torrent>
+  server_state?: ServerState
+}
+
+function subscribeToAppState(callback: () => void) {
+  const subscription = AppState.addEventListener('change', callback)
+  return () => subscription.remove()
+}
+
+function isAppActive() {
+  return AppState.currentState === 'active' || AppState.currentState == null
+}
+
 export function useBtList() {
-  const url = commonStore((state) => state.loggedUserInfo?.url)
-  const homeOnTab = homeStore((state) => state.homeOnTab)
-  const appOnStage = homeStore((state) => state.appOnStage)
-  const [btList, setBtList] = useState<any[]>([])
-  const [btTotalInfo, setBtTotalInfo] = useState<any>({})
-  const [errCount, setErrCount] = useState(0)
-  const [manualRefresh, setManualRefresh] = useState(0)
-
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const inFlightRef = useRef(false)
-  const mountedRef = useRef(true)
-  const loopEnabledRef = useRef(homeOnTab && appOnStage)
-
-  function clearNextFetch() {
-    if (timerRef.current) {
-      clearTimeout(timerRef.current)
-      timerRef.current = null
-    }
-  }
+  const session = commonStore((state) => state.session)
+  const isFocused = useIsFocused()
+  const isActive = useSyncExternalStore(subscribeToAppState, isAppActive, isAppActive)
+  const [btList, setBtList] = useState<[string, Torrent][]>([])
+  const [btTotalInfo, setBtTotalInfo] = useState<ServerState>({})
+  const [refresh, refetch] = useReducer((value: number) => value + 1, 0)
+  const refetchBtList = useCallback(() => refetch(), [])
 
   useEffect(() => {
-    loopEnabledRef.current = homeOnTab && appOnStage
-  }, [homeOnTab, appOnStage])
-
-  useEffect(() => {
-    if (!homeOnTab || !appOnStage || !url) {
-      clearNextFetch()
-      setBtTotalInfo({ connection_status: `Background` })
+    if (!session || !isFocused || !isActive) {
+      setBtTotalInfo({ connection_status: 'Background' })
       return
     }
 
-    async function fetch() {
-      if (!mountedRef.current || !loopEnabledRef.current || inFlightRef.current) return
+    const controller = new AbortController()
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let failures = 0
 
-      // 只允许一个请求在路上，防止并发重入
-      inFlightRef.current = true
+    async function poll(url: string) {
       try {
-        const response = await request({
-          url: `${url}/api/v2/sync/maindata`,
-          method: 'POST',
-          withOutLog: true,
+        const response = await request<MainData>(url, 'sync/maindata', {
+          method: 'GET',
+          params: { rid: 0 },
+          signal: controller.signal,
         })
-        const btlistTmp = Object.values(response.torrents || {})
-        if (!mountedRef.current) return
-        setBtList(btlistTmp)
-        setBtTotalInfo(response.server_state || {})
-        setErrCount(0)
-        console.log('Fetched torrents, time:', new Date().toLocaleTimeString())
+        if (controller.signal.aborted || commonStore.getState().session !== session) return
+        if (!response?.full_update || typeof response.rid !== 'number') {
+          throw new Error('无效的种子列表响应')
+        }
+        setBtList(Object.entries(response.torrents ?? {}))
+        setBtTotalInfo(response.server_state ?? {})
+        failures = 0
       } catch (error) {
-        if (!mountedRef.current) return
-        console.log('Error fetching torrents:', error)
-        setBtTotalInfo({ connection_status: `retrying...(${errCount})` })
-        setErrCount((prev) => prev + 1)
-      } finally {
-        inFlightRef.current = false
-        clearNextFetch()
-        if (!mountedRef.current || !loopEnabledRef.current) return
-        timerRef.current = setTimeout(() => {
-          void fetch()
-        }, 3000)
+        const store = commonStore.getState()
+        if (controller.signal.aborted || store.session !== session) return
+        const status = getHttpStatus(error)
+        if (status === 401 || status === 403) {
+          store.setSession()
+          return
+        }
+        failures += 1
+        setBtTotalInfo({ connection_status: `retrying...(${failures})` })
       }
+      if (!controller.signal.aborted) timer = setTimeout(() => void poll(url), 3000)
     }
 
-    void fetch()
-
+    void poll(session.url)
     return () => {
-      clearNextFetch()
+      controller.abort()
+      clearTimeout(timer)
     }
-  }, [homeOnTab, appOnStage, url, manualRefresh])
+  }, [session, isFocused, isActive, refresh])
 
-  useEffect(() => {
-    return () => {
-      mountedRef.current = false
-      clearNextFetch()
-    }
-  }, [])
-
-  function refetchBtList() {
-    setTimeout(() => {
-      setManualRefresh((prev) => prev + 1)
-    }, 1000)
-  }
-
-  return { btList, btTotalInfo, errCount, refetchBtList }
+  return { btList, btTotalInfo, refetchBtList }
 }

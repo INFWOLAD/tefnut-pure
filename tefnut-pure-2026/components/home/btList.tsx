@@ -1,10 +1,10 @@
-import { AppState, View, ScrollView, Pressable, Alert, type AlertButton } from 'react-native'
-import { use, useEffect, useRef } from 'react'
-import { Progress } from '@/components//ui/progress'
+import { View, ScrollView, Pressable, Alert, Modal } from 'react-native'
+import { useState } from 'react'
+import { Button } from '@/components/ui/button'
+import { Progress } from '@/components/ui/progress'
 import { Text } from '@/components/ui/text'
 import { Badge } from '@/components/ui/badge'
 import { useBtList } from '@/hooks/useBtList'
-import { homeStore } from '@/store/homeStore'
 import { commonStore } from '@/store/commonStore'
 import { Icon } from '@/components/ui/icon'
 import {
@@ -16,12 +16,20 @@ import {
   FileScan,
   Link,
 } from 'lucide-react-native'
-import { request } from '@/utils/request'
+import { formEncode, request } from '@/utils/request'
+
+type TorrentAction = {
+  text: string
+  onPress: () => void
+  style?: 'destructive'
+}
 
 const stateMap: { [key: string]: string } = {
   error: '错误',
   pausedUP: '上传已暂停',
   pausedDL: '下载已暂停',
+  stoppedUP: '上传已停止',
+  stoppedDL: '下载已停止',
   queuedUP: '排队上传',
   queuedDL: '排队下载',
   checkingUP: '检查上传',
@@ -36,64 +44,53 @@ const stateMap: { [key: string]: string } = {
 }
 
 export default function BtList() {
-  const appState = useRef(AppState.currentState)
-  const url = commonStore((state) => state.loggedUserInfo?.url)
-  const setAppOnStage = homeStore((state) => state.setAppOnStage)
-  const setLogged = commonStore((state) => state.setLogged)
-  const { btList, btTotalInfo, errCount, refetchBtList } = useBtList()
+  const [selectedTorrent, setSelectedTorrent] = useState<{
+    name: string
+    state: string
+    hash: string
+  }>()
+  const [confirmDelete, setConfirmDelete] = useState(false)
+  const session = commonStore((state) => state.session)
+  const { btList, btTotalInfo, refetchBtList } = useBtList()
 
-  useEffect(() => {
-    const sub = AppState.addEventListener('change', (nextState) => {
-      if (appState.current === 'active' && nextState !== 'active') {
-        console.log('进入后台')
-        setAppOnStage(false)
-      }
-
-      if (appState.current !== 'active' && nextState === 'active') {
-        console.log('回到前台')
-        setAppOnStage(true)
-      }
-      appState.current = nextState
-    })
-    return () => sub.remove()
-  }, [])
-
-  useEffect(() => {
-    if (errCount >= 5) {
-      console.log('连续5次请求失败, 停止轮询')
-      setLogged(false)
-    }
-  }, [errCount])
-
-  async function handleBtAction(hash: string, action: string, Ext?: string) {
+  async function handleBtAction(hash: string, action: string, deleteFiles = false) {
+    closeTorrentMenu()
+    if (!session || commonStore.getState().session !== session) return
     try {
-      const res = await request({
-        url: `${url}/api/v2/torrents/${action}`,
-        data: `hashes=${hash}${Ext ? Ext : ''}`,
-        method: 'POST',
-        withOutLog: false,
-      })
-      refetchBtList()
-    } catch (error) {
-      console.error('操作失败:', error)
+      const fields: Record<string, string> = { hashes: hash }
+      if (action === 'delete') fields.deleteFiles = String(deleteFiles)
+      await request(session.url, `torrents/${action}`, { data: formEncode(fields) })
+      if (commonStore.getState().session === session) refetchBtList()
+    } catch {
+      Alert.alert('操作失败', '请检查连接后重试')
     }
   }
 
-  function actionListBtn(btState: string, hash: string): AlertButton[] {
-    const actionButtons: AlertButton[] = [{ text: '取消', style: 'cancel' }]
+  function closeTorrentMenu() {
+    setSelectedTorrent(undefined)
+    setConfirmDelete(false)
+  }
 
-    if (btState === 'downloading') {
+  function actionListBtn(btState: string, hash: string): TorrentAction[] {
+    const actionButtons: TorrentAction[] = []
+    const modern = (session?.serverMajor ?? 4) >= 5
+
+    if (
+      ['downloading', 'stalledDL', 'queuedDL', 'metaDL', 'forcedDL', 'forcedMetaDL'].includes(
+        btState
+      )
+    ) {
       actionButtons.push({
         text: '暂停下载',
-        onPress: () => handleBtAction(hash, 'pause'),
+        onPress: () => handleBtAction(hash, modern ? 'stop' : 'pause'),
       })
-    } else if (btState === 'pausedDL') {
+    } else if (btState === 'pausedDL' || btState === 'stoppedDL') {
       actionButtons.push({
         text: '继续下载',
-        onPress: () => handleBtAction(hash, 'resume'),
+        onPress: () => handleBtAction(hash, modern ? 'start' : 'resume'),
       })
     }
-    const otherActions: AlertButton[] = [
+    const otherActions: TorrentAction[] = [
       {
         text: '重新检查',
         onPress: () => handleBtAction(hash, 'recheck'),
@@ -105,16 +102,7 @@ export default function BtList() {
       {
         text: '删除任务',
         style: 'destructive',
-        onPress: () => {
-          Alert.alert('确认删除', '删除将同步删除本地文件', [
-            { text: '取消', style: 'cancel' },
-            {
-              text: '删除',
-              style: 'destructive',
-              onPress: () => handleBtAction(hash, 'delete', '&deleteFiles=true'),
-            },
-          ])
-        },
+        onPress: () => setConfirmDelete(true),
       },
     ]
     actionButtons.push(...otherActions)
@@ -126,6 +114,44 @@ export default function BtList() {
       keyboardShouldPersistTaps="handled"
       contentContainerClassName="sm:flex-1 m-safe justify-center px-4"
       keyboardDismissMode="interactive">
+      <Modal
+        visible={!!selectedTorrent}
+        transparent
+        animationType="fade"
+        onRequestClose={closeTorrentMenu}>
+        <View className="flex-1 items-center justify-center bg-black/50 p-6">
+          <View className="w-full max-w-sm gap-2 rounded-2xl bg-background p-4">
+            <Text className="mb-2 text-lg font-semibold" numberOfLines={2}>
+              {selectedTorrent?.name}
+            </Text>
+            {selectedTorrent &&
+              (confirmDelete ? (
+                <>
+                  <Text className="mb-2">删除任务将同步删除本地文件。</Text>
+                  <Button
+                    variant="destructive"
+                    onPress={() => {
+                      void handleBtAction(selectedTorrent.hash, 'delete', true)
+                    }}>
+                    <Text>确认删除</Text>
+                  </Button>
+                </>
+              ) : (
+                actionListBtn(selectedTorrent.state, selectedTorrent.hash).map((action) => (
+                  <Button
+                    key={action.text}
+                    variant={action.style === 'destructive' ? 'destructive' : 'outline'}
+                    onPress={action.onPress}>
+                    <Text>{action.text}</Text>
+                  </Button>
+                ))
+              ))}
+            <Button variant="ghost" onPress={closeTorrentMenu}>
+              <Text>取消</Text>
+            </Button>
+          </View>
+        </View>
+      </Modal>
       <View className="mb-4 w-full flex-row items-center justify-around gap-4">
         <View className="flex-row items-center gap-2">
           <Icon as={Link} size={12} />
@@ -151,17 +177,11 @@ export default function BtList() {
       </View>
       {btList && btList.length > 0 && (
         <View className="mb-safe w-full max-w-sm">
-          {btList.map((bt) => (
+          {btList.map(([hash, bt]) => (
             <Pressable
-              key={bt.infohash_v2 || bt.infohash_v1}
-              className="bo mb-4 w-full rounded-[28px] bg-muted p-4"
-              onPress={() => {
-                Alert.alert(
-                  '当前种子',
-                  `${bt.name}`,
-                  actionListBtn(bt.state, bt.infohash_v2 || bt.infohash_v1)
-                )
-              }}>
+              key={hash}
+              className="mb-4 w-full rounded-[28px] bg-muted p-4"
+              onPress={() => setSelectedTorrent({ name: bt.name, state: bt.state, hash })}>
               <Text className="text-[12px] text-muted-foreground">
                 {`${new Date(bt.added_on * 1000).toLocaleString()} - ${bt.num_seeds} seeds`}
               </Text>
@@ -189,7 +209,7 @@ export default function BtList() {
                       variant={
                         bt.state === 'downloading'
                           ? 'secondary'
-                          : bt.state === 'pausedDL'
+                          : ['pausedDL', 'stoppedDL'].includes(bt.state)
                             ? 'default'
                             : 'outline'
                       }

@@ -1,81 +1,62 @@
-// 公共请求方法，实例：
-// const controller = createRequestController();
+import axios, { type AxiosRequestConfig } from 'axios'
 
-// request({
-//   url: "/api/v1/slow-task",
-//   method: "POST",
-//   controller,
-// }).catch(() => {});
+const client = axios.create({ timeout: 5000, withCredentials: true })
 
-// // 3 秒后中断
-// setTimeout(() => {
-//   controller.abort(); // 无 toast
-// }, 3000);
-
-// 封装的axios，请注意因为使用toast弹出信息，如果toast则调用的组件必须包裹<ToastProvider>，传入toast给request
-import axios, { AxiosRequestConfig, AxiosResponse } from 'axios'
-// 创建 axios 实例
-const instance = axios.create({
-  timeout: 5000,
-  withCredentials: true,
-})
-
-// 请求拦截器
-instance.interceptors.request.use(
-  (config) => {
-    return config
-  },
-  (error) => Promise.reject(error)
-)
-
-// 响应拦截器
-instance.interceptors.response.use(
-  (response) => {
-    return response
-  },
-  (error) => {
-    // 不 toast，这部分由封装的 request 控制
-    return Promise.reject(error)
+export function normalizeServerUrl(input: string) {
+  const url = input.trim().replace(/\/+$/, '')
+  if (!/^https?:\/\/(?:\[[0-9a-f:.]+\]|[a-z0-9._-]+)(?::\d{1,5})?(?:\/[^\s?#\\]*)?$/i.test(url)) {
+    throw new Error('请输入有效的 qBittorrent 地址，例如 http://192.168.1.2:8080')
   }
-)
-
-// -------------------------
-// 支持静默 & 中断的封装方法
-// -------------------------
-
-interface RequestOptions extends AxiosRequestConfig {
-  specialErr?: {
-    keywords: string // 错误关键词，用于http status无法判断错误信息时
-    msg: string // 检测到关键词时返回的错误信息
-  }
-  withOutLog?: boolean // 是否关闭请求日志
+  return url
 }
 
-export async function request<T = any>(options: RequestOptions): Promise<T> {
-  const { specialErr, withOutLog = false, ...rest } = options
+function send<T>(serverUrl: string, endpoint: string, options: AxiosRequestConfig = {}) {
+  return client<T>({
+    method: 'POST',
+    ...options,
+    url: `${serverUrl}/api/v2/${endpoint}`,
+    headers: {
+      Referer: `${serverUrl}/`,
+      'Content-Type': 'application/x-www-form-urlencoded',
+      ...options.headers,
+    },
+  })
+}
 
-  try {
-    if (!withOutLog) {
-      console.log('请求发出', rest)
-    }
-    const res: AxiosResponse<T> = await instance({
-      ...rest,
-    })
-    if (!withOutLog) {
-      console.log('请求返回', res.data)
-    }
-    // 自定义错误关键词和错误展示信息
-    if (typeof res.data === 'string' && specialErr && res.data.includes(specialErr.keywords)) {
-      return Promise.reject(specialErr.msg)
-    }
-    return res.data
-  } catch (err: any) {
-    // 如果是手动中断，不弹 toast
-    if (axios.isCancel(err) || err?.name === 'CanceledError') {
-      console.log('Request aborted:', rest.url)
-      return Promise.reject(err)
-    }
+export async function request<T>(
+  serverUrl: string,
+  endpoint: string,
+  options?: AxiosRequestConfig
+) {
+  return (await send<T>(serverUrl, endpoint, options)).data
+}
 
-    return Promise.reject(err)
+export function formEncode(fields: Record<string, string>) {
+  return Object.entries(fields)
+    .map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`)
+    .join('&')
+}
+
+export function getHttpStatus(error: unknown) {
+  return axios.isAxiosError(error) ? error.response?.status : undefined
+}
+
+export async function loginToServer(
+  url: string,
+  username: string,
+  password: string,
+  signal: AbortSignal
+) {
+  const login = await send<string>(url, 'auth/login', {
+    data: formEncode({ username, password }),
+    signal,
+  })
+  const body = typeof login.data === 'string' ? login.data.trim() : ''
+  if (login.status !== 204 && body !== 'Ok.') {
+    throw new Error(body === 'Fails.' ? '用户名或密码错误' : '服务器返回了无法识别的登录响应')
   }
+  const version = await request<string>(url, 'app/version', { method: 'GET', signal })
+  const match = typeof version === 'string' && /^v?(\d+)\.\d+/i.exec(version.trim())
+  if (!match) throw new Error('无法识别 qBittorrent 版本')
+  return Number(match[1])
 }

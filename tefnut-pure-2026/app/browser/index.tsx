@@ -1,174 +1,277 @@
 import { WebView } from 'react-native-webview'
-import type { WebView as WebViewType } from 'react-native-webview'
-import { use, useEffect, useRef, useState } from 'react'
-import { Alert, View } from 'react-native'
-import type { SearchBarCommands } from 'react-native-screens'
-import { Stack } from 'expo-router'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { Alert, Keyboard, Linking, Platform, View } from 'react-native'
+import { SafeAreaView } from 'react-native-safe-area-context'
 import * as SecureStore from 'expo-secure-store'
-import { request } from '@/utils/request'
+import { getHttpStatus, request } from '@/utils/request'
+import { DEFAULT_BROWSER_URL, normalizeBrowserAddress, parseBrowserUrl } from '@/utils/browserUrl'
 import { commonStore } from '@/store/commonStore'
 import { Skeleton } from '@/components/ui/skeleton'
+import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import { Text } from '@/components/ui/text'
 
 export default function BrowserSheet() {
-  const searchBarRef = useRef<SearchBarCommands | null>(null)
-  const webviewRef = useRef<WebViewType>(null)
+  const webView = useRef<WebView>(null)
+  const currentPage = useRef('')
+  const requestedPage = useRef('')
+  const initialDefaultApplied = useRef(false)
+  const hasDraft = useRef(false)
+  const loadFailed = useRef(false)
+  const [address, setAddress] = useState('')
+  const [addressError, setAddressError] = useState('')
+  const [webViewRevision, setWebViewRevision] = useState(0)
   const [loading, setLoading] = useState(false)
   const [firstReady, setFirstReady] = useState(false)
   const [browserUrl, setBrowserUrl] = useState('')
-  const browserUrlInStore = commonStore((state) => state.browserUrl)
-  const setBrowserUrlInStore = commonStore((state) => state.setBrowserUrl)
-  const [addedUrls, setAddedUrls] = useState<string[]>([])
-  const loggedUserInfo = commonStore((state) => state.loggedUserInfo)
+  const defaultUrl = commonStore((state) => state.browserUrl)
+  const session = commonStore((state) => state.session)
+  const submissions = useMemo(
+    () => ({
+      pending: new Set<string>(),
+      added: new Set<string>(),
+    }),
+    [session]
+  )
 
   useEffect(() => {
-    async function getDefaultUrl() {
-      const storedUrl = await SecureStore.getItemAsync('browser_url')
-      setBrowserUrlInStore(storedUrl || 'https://www.bing.com')
-      if (!storedUrl) {
-        await SecureStore.setItemAsync('browser_url', 'https://www.bing.com')
-        searchBarRef.current?.setText('https://www.bing.com')
-        setBrowserUrl('https://www.bing.com')
-      } else {
-        searchBarRef.current?.setText(storedUrl)
-        setBrowserUrl(storedUrl)
+    let active = true
+    async function loadDefaultUrl() {
+      let storedUrl: string | null = null
+      try {
+        storedUrl = await SecureStore.getItemAsync('browser_url')
+      } catch {
+        // The browser can still open its default page without local storage.
+      }
+      const store = commonStore.getState()
+      if (active && !store.browserUrl) {
+        store.setBrowserUrl(
+          (storedUrl && normalizeBrowserAddress(storedUrl)) || DEFAULT_BROWSER_URL
+        )
       }
     }
-    getDefaultUrl()
+    void loadDefaultUrl()
+    return () => {
+      active = false
+    }
   }, [])
 
   useEffect(() => {
-    if (browserUrlInStore && browserUrlInStore !== browserUrl) {
-      setBrowserUrl(browserUrlInStore)
-      searchBarRef.current?.setText(browserUrlInStore)
-      webviewRef.current?.reload()
-    }
-  }, [browserUrlInStore])
+    if (!defaultUrl) return
+    const skipInitialDefault = !initialDefaultApplied.current && !!requestedPage.current
+    initialDefaultApplied.current = true
+    if (skipInitialDefault) return
+    requestedPage.current = defaultUrl
+    setBrowserUrl(defaultUrl)
+    if (!hasDraft.current) setAddress(defaultUrl)
+  }, [defaultUrl])
 
-  // 将url存入zustand
-  async function handleMagnet(url: string) {
-    // 防止重复添加相同的磁力链接
-    if (addedUrls.includes(url)) {
+  function openAddress(input: string) {
+    const url = normalizeBrowserAddress(input)
+    if (!url) {
+      setAddressError('请输入有效的网址，例如 www.bing.com')
+      return
+    }
+    setAddressError('')
+    hasDraft.current = false
+    setAddress(url)
+    Keyboard.dismiss()
+
+    if (Platform.OS === 'web') {
+      requestedPage.current = url
+      void Linking.openURL(url).catch(() => setAddressError('无法打开该网址'))
+      return
+    }
+
+    if (loadFailed.current && (currentPage.current === url || requestedPage.current === url)) {
+      requestedPage.current = url
+      setBrowserUrl(url)
+      setWebViewRevision((revision) => revision + 1)
+      return
+    }
+    if (currentPage.current === url) {
+      webView.current?.reload()
+      return
+    }
+    if (requestedPage.current === url && webView.current && currentPage.current) {
+      // The source prop is unchanged if the current page followed a link or redirect.
+      webView.current.injectJavaScript(`window.location.assign(${JSON.stringify(url)}); true;`)
+      return
+    }
+
+    requestedPage.current = url
+    setBrowserUrl(url)
+  }
+
+  function handleMagnet(input: string) {
+    const magnet = input.trim()
+    if (
+      !/^magnet:\?[^\s\x00-\x1f\x7f]+$/i.test(magnet) ||
+      !/[?&]xt=urn(?::|%3a)(?:btih|btmh)(?::|%3a)[a-z0-9]+(?:&|$)/i.test(magnet)
+    )
+      return
+
+    if (!session || commonStore.getState().session !== session) {
+      Alert.alert('请先登录', '登录 qBittorrent 后即可添加磁力链接')
+      return
+    }
+    if (submissions.added.has(magnet)) {
       Alert.alert('提示', '该磁力链接已添加')
       return
     }
-    setAddedUrls((prev) => [...prev, url])
-    const res = await addTask(url)
-    if (res.success) {
-      Alert.alert('提示', '任务添加成功')
-    } else {
-      Alert.alert('提示', res.msg || '磁力链接添加失败')
-    }
-  }
+    if (submissions.pending.size > 0) return
 
-  // 添加磁力
-  async function addTask(magnet: string) {
-    // 处理提交逻辑
-    const formData = new FormData()
-    formData.append('urls', magnet)
-    console.log('Submitting magnet link:', magnet, formData)
-    if (!loggedUserInfo?.url || !loggedUserInfo?.username) {
-      console.error('缺少登录信息，无法提交磁力链接')
-      return { success: false, msg: '缺少登录信息，无法提交磁力链接' }
+    async function submitMagnet() {
+      try {
+        if (!session || commonStore.getState().session !== session) return
+        const formData = new FormData()
+        formData.append('urls', magnet)
+        const response = await request<string | { success_count?: number; pending_count?: number }>(
+          session.url,
+          'torrents/add',
+          {
+            headers: { 'Content-Type': 'multipart/form-data' },
+            data: formData,
+          }
+        )
+        if (commonStore.getState().session !== session) return
+        const pending = typeof response === 'object' && (response?.pending_count ?? 0) > 0
+        const added =
+          typeof response === 'string'
+            ? response.trim() === 'Ok.'
+            : (response?.success_count ?? 0) > 0
+        if (!added && !pending) throw new Error('无效的任务添加响应')
+        submissions.added.add(magnet)
+        Alert.alert('提示', added ? '任务添加成功' : '服务器已接受添加请求')
+      } catch (error) {
+        if (commonStore.getState().session !== session) return
+        Alert.alert(
+          '添加失败',
+          getHttpStatus(error) === 409
+            ? '服务器未添加任务，链接可能已存在'
+            : '请检查连接或链接后重试'
+        )
+      } finally {
+        submissions.pending.delete(magnet)
+      }
     }
-    if (!magnet) {
-      console.error('磁力链接不能为空')
-      return { success: false, msg: '磁力链接不能为空' }
-    }
-    // 从zustand中取login的url
-    const response = await request({
-      url: `${loggedUserInfo?.url}/api/v2/torrents/add`,
-      method: 'POST',
-      headers: {
-        'Content-Type': 'multipart/form-data;',
-      },
-      data: formData,
-    })
-    console.log('Add torrent response:', response)
-    if (response && response.includes('Ok.')) {
-      console.log('磁力链接添加成功')
-      return { success: true }
-    } else {
-      console.error('磁力链接添加失败')
-      return { success: false, msg: '磁力链接添加失败' }
-    }
+
+    submissions.pending.add(magnet)
+    Alert.alert('添加磁力链接', magnet, [
+      { text: '取消', style: 'cancel', onPress: () => submissions.pending.delete(magnet) },
+      { text: '添加', onPress: () => void submitMagnet() },
+    ])
   }
 
   return (
-    <>
-      <Stack.SearchBar
-        ref={searchBarRef}
-        onSearchButtonPress={(event) => {
-          setBrowserUrl(event.nativeEvent.text)
-          console.log('SearchBar search:', event.nativeEvent.text)
-        }}
-        onCancelButtonPress={() => {
-          searchBarRef.current?.setText(browserUrl)
-          webviewRef.current?.reload()
-        }}
-      />
-      <View className="mt-safe h-full w-full">
+    <SafeAreaView edges={['top', 'left', 'right']} className="flex-1 bg-background">
+      <View className="gap-1 border-b border-border px-3 py-2">
+        <View className="flex-row items-center gap-2">
+          <Input
+            className="flex-1"
+            accessibilityLabel="浏览器地址"
+            placeholder="输入网址"
+            value={address}
+            onChangeText={(text) => {
+              hasDraft.current = true
+              setAddress(text)
+              setAddressError('')
+            }}
+            autoCapitalize="none"
+            autoCorrect={false}
+            spellCheck={false}
+            keyboardType="url"
+            returnKeyType="go"
+            selectTextOnFocus
+            submitBehavior="submit"
+            onSubmitEditing={({ nativeEvent }) => openAddress(nativeEvent.text)}
+          />
+          <Button onPress={() => openAddress(address)}>
+            <Text>{Platform.OS === 'web' ? '在新标签页打开' : '前往'}</Text>
+          </Button>
+        </View>
+        {!!addressError && (
+          <Text accessibilityLiveRegion="polite" className="text-sm text-destructive">
+            {addressError}
+          </Text>
+        )}
+      </View>
+      <View className="flex-1">
         {/* 加载条 */}
         <View
           style={{ display: loading && firstReady ? 'flex' : 'none' }}
           className="h-1 w-full animate-pulse bg-blue-400"
         />
-        <WebView
-          ref={webviewRef}
-          source={{ uri: browserUrl }}
-          pullToRefreshEnabled={true}
-          onLoadStart={() => {
-            setLoading(true)
-            console.log('WebView load start')
-          }}
-          onLoadEnd={(syntheticEvent) => {
-            setLoading(false)
-            setFirstReady(true)
-            // update component to be aware of loading status
-            const { nativeEvent } = syntheticEvent
-            setBrowserUrl(nativeEvent.url)
-            searchBarRef.current?.setText(nativeEvent.url)
-            console.log('WebView load end')
-          }}
-          startInLoadingState={true}
-          renderLoading={() => (
-            <View className="h-full w-full items-center justify-center">
-              <View className="gap-2">
-                <Skeleton className="h-20 w-[300px]" />
-                <Skeleton className="h-8 w-[280px]" />
-                <Skeleton className="h-4 w-[250px]" />
-                <Skeleton className="h-4 w-[230px]" />
-                <Skeleton className="h-4 w-[200px]" />
-                <Skeleton className="h-4 w-[200px]" />
+        {Platform.OS !== 'web' && browserUrl && (
+          <WebView
+            key={webViewRevision}
+            ref={webView}
+            source={{ uri: browserUrl }}
+            pullToRefreshEnabled={true}
+            onLoadStart={() => {
+              loadFailed.current = false
+              setLoading(true)
+            }}
+            onLoadEnd={() => {
+              setLoading(false)
+              setFirstReady(true)
+            }}
+            onError={({ nativeEvent }) => {
+              loadFailed.current = true
+              currentPage.current = parseBrowserUrl(nativeEvent.url || '') ?? requestedPage.current
+              if (!hasDraft.current) setAddress(currentPage.current)
+            }}
+            onNavigationStateChange={({ url, loading: pageLoading }) => {
+              const pageUrl = parseBrowserUrl(url)
+              if (!pageUrl) return
+              currentPage.current = pageUrl
+              if (!pageLoading && !hasDraft.current) setAddress(pageUrl)
+            }}
+            renderError={() => (
+              <View className="flex-1 items-center justify-center gap-3 px-6">
+                <Text>无法加载网页</Text>
+                <Button
+                  variant="outline"
+                  onPress={() => openAddress(currentPage.current || browserUrl)}>
+                  <Text>重试</Text>
+                </Button>
               </View>
-            </View>
-          )}
-          // 仅在磁力模式下推送磁力任务
-          onMessage={(event) => {
-            const href = event.nativeEvent.data
-            console.log('捕获到磁力链接：', href)
-            handleMagnet(href)
-          }}
-          // webview共享cookie到全局，用于NitroCookies管理
-          sharedCookiesEnabled={true}
-          // 只有ios支持左右滑动手势
-          allowsBackForwardNavigationGestures={true}
-          injectedJavaScript={`
-          document.addEventListener('click', function(e) {
-            const a = e.target.closest('a');
-            if (a && a.href.startsWith('magnet:')) {
-              e.preventDefault(); // 阻止 WebView 自己加载
-              window.ReactNativeWebView.postMessage(a.href);
-            }
-          });
-          document.addEventListener('copy', function (e) {
-            const selection = window.getSelection()?.toString();
-            if (selection && selection.startsWith('magnet:')) {
-              window.ReactNativeWebView.postMessage(selection);
-            }
-          });
-        `}
-        />
+            )}
+            startInLoadingState={true}
+            renderLoading={() => (
+              <View className="h-full w-full items-center justify-center">
+                <View className="gap-2">
+                  <Skeleton className="h-20 w-[300px]" />
+                  <Skeleton className="h-8 w-[280px]" />
+                  <Skeleton className="h-4 w-[250px]" />
+                  <Skeleton className="h-4 w-[230px]" />
+                  <Skeleton className="h-4 w-[200px]" />
+                  <Skeleton className="h-4 w-[200px]" />
+                </View>
+              </View>
+            )}
+            onMessage={(event) => handleMagnet(event.nativeEvent.data)}
+            sharedCookiesEnabled={true}
+            allowsBackForwardNavigationGestures={true}
+            injectedJavaScript={`
+            document.addEventListener('click', function(e) {
+              const link = e.target.closest?.('a');
+              if (link && link.href.startsWith('magnet:')) {
+                e.preventDefault();
+                window.ReactNativeWebView.postMessage(link.href);
+              }
+            });
+            document.addEventListener('copy', function() {
+              const selection = window.getSelection()?.toString();
+              if (selection && selection.startsWith('magnet:')) {
+                window.ReactNativeWebView.postMessage(selection);
+              }
+            });
+            true;
+          `}
+          />
+        )}
       </View>
-    </>
+    </SafeAreaView>
   )
 }
