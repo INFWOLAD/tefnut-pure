@@ -2,6 +2,8 @@ import { WebView } from 'react-native-webview'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Alert, Keyboard, Linking, Platform, View } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
+import { useColorScheme } from 'nativewind'
+import { THEME } from '@/lib/theme'
 import * as SecureStore from 'expo-secure-store'
 import { getHttpStatus, request } from '@/utils/request'
 import { DEFAULT_BROWSER_URL, normalizeBrowserAddress, parseBrowserUrl } from '@/utils/browserUrl'
@@ -12,6 +14,8 @@ import { Input } from '@/components/ui/input'
 import { Text } from '@/components/ui/text'
 
 export default function BrowserSheet() {
+  const { colorScheme } = useColorScheme()
+  const backgroundColor = THEME[colorScheme ?? 'light'].background
   const webView = useRef<WebView>(null)
   const currentPage = useRef('')
   const requestedPage = useRef('')
@@ -130,7 +134,6 @@ export default function BrowserSheet() {
           session.url,
           'torrents/add',
           {
-            headers: { 'Content-Type': 'multipart/form-data' },
             data: formData,
           }
         )
@@ -206,6 +209,9 @@ export default function BrowserSheet() {
           <WebView
             key={webViewRevision}
             ref={webView}
+            webviewDebuggingEnabled={__DEV__}
+            style={{ backgroundColor }}
+            containerStyle={{ backgroundColor }}
             source={{ uri: browserUrl }}
             pullToRefreshEnabled={true}
             onLoadStart={() => {

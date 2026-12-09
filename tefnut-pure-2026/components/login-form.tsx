@@ -91,15 +91,14 @@ export function SignInForm() {
 
   return (
     <>
-      <View className="px-4" style={{ height: 80 }}>
-        <Alert
-          variant="destructive"
-          style={{ display: errorMsg ? 'flex' : 'none' }}
-          icon={AlertCircleIcon}>
-          <AlertTitle>登录失败</AlertTitle>
-          <AlertDescription>{errorMsg}</AlertDescription>
-        </Alert>
-      </View>
+      {!!errorMsg && (
+        <View className="mb-3 px-4">
+          <Alert variant="destructive" icon={AlertCircleIcon}>
+            <AlertTitle>登录失败</AlertTitle>
+            <AlertDescription>{errorMsg}</AlertDescription>
+          </Alert>
+        </View>
+      )}
       <View className="gap-6">
         <Card className="border-border/0 shadow-none sm:border-border sm:shadow-sm sm:shadow-black/5">
           <CardHeader>

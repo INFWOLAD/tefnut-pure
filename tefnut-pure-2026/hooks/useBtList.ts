@@ -1,6 +1,5 @@
 import { getHttpStatus, request } from '@/utils/request'
 import { commonStore } from '@/store/commonStore'
-import { useIsFocused } from '@react-navigation/native'
 import { useCallback, useEffect, useReducer, useState, useSyncExternalStore } from 'react'
 import { AppState } from 'react-native'
 
@@ -41,7 +40,6 @@ function isAppActive() {
 
 export function useBtList() {
   const session = commonStore((state) => state.session)
-  const isFocused = useIsFocused()
   const isActive = useSyncExternalStore(subscribeToAppState, isAppActive, isAppActive)
   const [btList, setBtList] = useState<[string, Torrent][]>([])
   const [btTotalInfo, setBtTotalInfo] = useState<ServerState>({})
@@ -49,7 +47,7 @@ export function useBtList() {
   const refetchBtList = useCallback(() => refetch(), [])
 
   useEffect(() => {
-    if (!session || !isFocused || !isActive) {
+    if (!session || !isActive) {
       setBtTotalInfo({ connection_status: 'Background' })
       return
     }
@@ -91,7 +89,7 @@ export function useBtList() {
       controller.abort()
       clearTimeout(timer)
     }
-  }, [session, isFocused, isActive, refresh])
+  }, [session, isActive, refresh])
 
   return { btList, btTotalInfo, refetchBtList }
 }
